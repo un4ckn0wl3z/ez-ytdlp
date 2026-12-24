@@ -324,6 +324,8 @@ const RELEASES: &str = match option_env!("EZ_YTDLP_RELEASES") {
     None => "https://github.com/un4ckn0wl3z/ez-ytdlp/releases",
 };
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// What to show: development builds also name their commit. See build.rs.
+const VERSION_LABEL: &str = env!("EZ_YTDLP_VERSION_LABEL");
 
 /// The release file for this computer, as named in .github/workflows/ci.yml.
 fn update_asset() -> Option<&'static str> {
@@ -1000,7 +1002,7 @@ fn App() -> Element {
     rsx! {
         style { {CSS} }
         header {
-            h1 { "ez-ytdlp " small { class: "muted", "v{VERSION}" } }
+            h1 { "ez-ytdlp " small { class: "muted", "v{VERSION_LABEL}" } }
             div { class: "row",
                 button { class: "ghost", onclick: move |_| { let en = settings.peek().english; settings.write().english = !en; },
                     if s.english { "ไทย" } else { "English" }

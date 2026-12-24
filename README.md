@@ -58,7 +58,7 @@ Needs a recent stable Rust. On Debian or Ubuntu first run `sudo apt install libw
 cargo run --release
 ```
 
-All the code is in `src/main.rs`. To publish a release, set `version` in `Cargo.toml`, then push a matching tag such as `v0.2.0`; GitHub Actions builds and uploads the files.
+All the code is in `src/main.rs`; `build.rs` only sets the version shown next to the name. A release shows `v0.2.0`, while any other build shows something like `v0.2.0-dev (abc1234)`, where the last part is the commit. To publish a release, set `version` in `Cargo.toml`, then push a matching tag such as `v0.2.0`; GitHub Actions builds and uploads the files.
 
 Download only what you have the right to download.
 
