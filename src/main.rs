@@ -8,7 +8,11 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use dioxus::desktop::{
@@ -18,7 +22,7 @@ use dioxus::desktop::{
         event_loop::EventLoopWindowTarget,
         window::Window,
     },
-    wry::{NewWindowResponse, WebView, WebViewBuilder, cookie::Cookie},
+    wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, cookie::Cookie},
 };
 use dioxus::prelude::*;
 use serde_json::{Value, json};
@@ -34,6 +38,16 @@ const BROWSERS: [&str; 8] = [
     "firefox", "chrome", "edge", "brave", "safari", "chromium", "opera", "vivaldi",
 ];
 
+/// The interface language. Kept outside the signals so that `tr!` also works in native callbacks.
+static ENGLISH: AtomicBool = AtomicBool::new(false);
+
+/// `tr!("Thai", "English", args...)` formats whichever language is active.
+macro_rules! tr {
+    ($th:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        if ENGLISH.load(Ordering::Relaxed) { format!($en $(, $arg)*) } else { format!($th $(, $arg)*) }
+    };
+}
+
 fn main() {
     let mut config = Config::new()
         .with_window(
@@ -41,6 +55,7 @@ fn main() {
                 .with_title("ez-ytdlp")
                 .with_inner_size(LogicalSize::new(860.0, 780.0)),
         )
+        .with_data_directory(data_dir().join("webview"))
         .with_background_color((20, 22, 28, 255))
         .with_custom_event_handler(login_event_handler);
     // macOS needs the default menu for Cmd+C / Cmd+V to work.
@@ -56,15 +71,31 @@ fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn data_dir() -> PathBuf {
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        Some(home().join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-    };
-    base.unwrap_or_else(|| home().join(".local/share")).join("ez-ytdlp")
+/// Everything the app stores (tools, settings, cookies) lives in this one folder. It sits next to
+/// the program, so the pair can be moved or carried around together. A macOS bundle must not be
+/// written to, and the program may be in a read-only place; then the user's data folder is used.
+fn data_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if !cfg!(target_os = "macos") {
+            let exe = std::env::current_exe().ok();
+            if let Some(dir) = exe.as_deref().and_then(Path::parent).map(|d| d.join("ez-ytdlp-data")) {
+                let probe = dir.join(".write-test");
+                if fs::create_dir_all(&dir).and_then(|_| fs::write(&probe, "")).is_ok() {
+                    let _ = fs::remove_file(probe);
+                    return dir;
+                }
+            }
+        }
+        let base = if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        } else if cfg!(target_os = "macos") {
+            Some(home().join("Library/Application Support"))
+        } else {
+            std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+        };
+        base.unwrap_or_else(|| home().join(".local/share")).join("ez-ytdlp")
+    })
 }
 
 fn login_cookies() -> PathBuf {
@@ -73,7 +104,7 @@ fn login_cookies() -> PathBuf {
 
 /// Our own directory first, then PATH, then places GUI apps on macOS don't get in PATH.
 fn search_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![data_dir()];
+    let mut dirs = vec![data_dir().to_path_buf()];
     dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
     dirs.push(home().join(".deno/bin"));
     if cfg!(unix) {
@@ -82,9 +113,12 @@ fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn exe_name(tool: &str) -> String {
+    format!("{tool}{}", std::env::consts::EXE_SUFFIX)
+}
+
 fn find_tool(name: &str) -> Option<PathBuf> {
-    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    search_dirs().into_iter().map(|d| d.join(&file)).find(|p| p.is_file())
+    search_dirs().into_iter().map(|d| d.join(exe_name(name))).find(|p| p.is_file())
 }
 
 /// Write a file that only the current user can read (cookies are credentials).
@@ -169,34 +203,107 @@ async fn run(mut cmd: Command, cancel: &Notify, mut on_line: impl FnMut(String))
     Ok(if child.wait().await?.success() { Outcome::Ok } else { Outcome::Failed })
 }
 
-/// Download the official yt-dlp build into our data directory.
-async fn install_ytdlp() -> Result<(), String> {
-    let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "aarch64") => "yt-dlp_arm64.exe",
-        ("windows", _) => "yt-dlp.exe",
-        ("macos", _) => "yt-dlp_macos",
-        ("linux", "aarch64") => "yt-dlp_linux_aarch64",
-        ("linux", "x86_64") => "yt-dlp_linux",
-        _ => return Err("ไม่มี yt-dlp สำเร็จรูปสำหรับระบบนี้ กรุณาติดตั้งเอง".into()),
+/// Where to get each tool for this computer.
+fn tool_sources() -> Vec<(&'static str, String)> {
+    let (ytdlp, ffmpeg, deno) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => ("yt-dlp.exe", "win32-x64", "x86_64-pc-windows-msvc"),
+        // There is no ARM build of ffmpeg here, but Windows on ARM runs x64 programs.
+        ("windows", "aarch64") => ("yt-dlp_arm64.exe", "win32-x64", "aarch64-pc-windows-msvc"),
+        ("macos", "x86_64") => ("yt-dlp_macos", "darwin-x64", "x86_64-apple-darwin"),
+        ("macos", "aarch64") => ("yt-dlp_macos", "darwin-arm64", "aarch64-apple-darwin"),
+        ("linux", "x86_64") => ("yt-dlp_linux", "linux-x64", "x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => ("yt-dlp_linux_aarch64", "linux-arm64", "aarch64-unknown-linux-gnu"),
+        _ => return Vec::new(),
     };
-    let dir = data_dir();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let part = dir.join("yt-dlp.part");
-    let mut cmd = command("curl");
-    cmd.args(["-fsSL", "--retry", "2", "-o"]).arg(&part).arg(format!(
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}"
-    ));
-    let mut last = String::new();
-    match run(cmd, &Notify::new(), |line| last = line).await {
-        Ok(Outcome::Ok) => {}
-        Ok(_) => return Err(format!("ดาวน์โหลด yt-dlp ไม่สำเร็จ: {last}")),
-        Err(e) => return Err(format!("เรียก curl ไม่ได้: {e}")),
+    let url = |repo: &str, file: String| format!("https://github.com/{repo}/releases/latest/download/{file}");
+    vec![
+        ("yt-dlp", url("yt-dlp/yt-dlp", ytdlp.into())),
+        ("ffmpeg", url("eugeneware/ffmpeg-static", format!("ffmpeg-{ffmpeg}.gz"))),
+        ("ffprobe", url("eugeneware/ffmpeg-static", format!("ffprobe-{ffmpeg}.gz"))),
+        ("deno", url("denoland/deno", format!("deno-{deno}.zip"))),
+    ]
+}
+
+/// Counts bytes on their way through and reports each megabyte.
+struct Progress<R> {
+    inner: R,
+    bytes: u64,
+    tx: mpsc::UnboundedSender<u64>,
+}
+
+impl<R: io::Read> io::Read for Progress<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let before = self.bytes >> 20;
+        self.bytes += n as u64;
+        if self.bytes >> 20 != before {
+            let _ = self.tx.send(self.bytes >> 20);
+        }
+        Ok(n)
     }
+}
+
+/// Download one tool, unpack it if needed, and only then put it in place.
+fn fetch_tool(name: &str, url: &str, tx: mpsc::UnboundedSender<u64>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use ureq::tls::{RootCerts, TlsConfig};
+    let agent = ureq::Agent::config_builder()
+        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_body(Some(Duration::from_secs(30 * 60)))
+        .build()
+        .new_agent();
+    let body = agent.get(url).call()?.into_body().into_reader();
+    let mut body = Progress { inner: body, bytes: 0, tx };
+
+    let part = data_dir().join(format!("{name}.part"));
+    let mut out = fs::File::create(&part)?;
+    if url.ends_with(".gz") {
+        io::copy(&mut flate2::read::GzDecoder::new(body), &mut out)?;
+    } else if url.ends_with(".zip") {
+        let mut data = Vec::new();
+        io::Read::read_to_end(&mut body, &mut data)?;
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(data))?;
+        io::copy(&mut archive.by_name(&exe_name(name))?, &mut out)?;
+    } else {
+        io::copy(&mut body, &mut out)?;
+    }
+    drop(out);
     #[cfg(unix)]
-    fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .map_err(|e| e.to_string())?;
-    fs::rename(&part, dir.join(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX)))
-        .map_err(|e| e.to_string())
+    fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    fs::rename(&part, data_dir().join(exe_name(name)))?;
+    Ok(())
+}
+
+/// Tools that are not in our own folder yet.
+fn missing_tools() -> Vec<&'static str> {
+    let names = tool_sources().into_iter().map(|(name, _)| name);
+    names.filter(|name| !data_dir().join(exe_name(name)).is_file()).collect()
+}
+
+/// Fetch every missing tool, plus the newest yt-dlp when `update` is set.
+async fn install_tools(update: bool, mut on_progress: impl FnMut(String)) -> Result<(), String> {
+    let missing = missing_tools();
+    let wanted: Vec<_> = tool_sources()
+        .into_iter()
+        .filter(|(name, _)| missing.contains(name) || (update && *name == "yt-dlp"))
+        .collect();
+    let count = wanted.len();
+    let mut errors = Vec::new();
+    for (n, (name, url)) in wanted.into_iter().enumerate() {
+        let n = n + 1;
+        on_progress(format!("{name} ({n}/{count})"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::task::spawn_blocking(move || fetch_tool(name, &url, tx));
+        while let Some(mb) = rx.recv().await {
+            on_progress(format!("{name} ({n}/{count}) · {mb} MB"));
+        }
+        match task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => errors.push(format!("{name}: {e}")),
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join(" · ")) }
 }
 
 // ---------------------------------------------------------------- login window
@@ -207,6 +314,7 @@ struct LoginWindow {
     // Field order matters: the webview must be dropped before its window.
     webview: WebView,
     window: Window,
+    _context: WebContext,
     done: oneshot::Sender<LoginResult>,
 }
 
@@ -221,14 +329,14 @@ thread_local! {
 fn login_event_handler<T: 'static>(event: &Event<T>, target: &EventLoopWindowTarget<T>) {
     if let Some((url, done)) = LOGIN_REQUEST.take() {
         match open_login(&url, target) {
-            Ok((webview, window)) => LOGIN_WINDOW.set(Some(LoginWindow { webview, window, done })),
-            Err(e) => drop(done.send(Err(format!("เปิดหน้าต่างล็อกอินไม่ได้: {e}")))),
+            Ok((webview, window, _context)) => LOGIN_WINDOW.set(Some(LoginWindow { webview, window, _context, done })),
+            Err(e) => drop(done.send(Err(tr!("เปิดหน้าต่างล็อกอินไม่ได้: {e}", "Could not open the login window: {e}")))),
         }
     }
     if let Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } = event {
         // Take it out first: reading cookies pumps events and may re-enter this handler.
         let login = LOGIN_WINDOW.with_borrow_mut(|w| w.take_if(|w| w.window.id() == *window_id));
-        if let Some(LoginWindow { webview, window, done }) = login {
+        if let Some(LoginWindow { webview, window, _context, done }) = login {
             let result = save_cookies(&webview);
             drop(webview);
             drop(window);
@@ -240,12 +348,14 @@ fn login_event_handler<T: 'static>(event: &Event<T>, target: &EventLoopWindowTar
 fn open_login<T: 'static>(
     url: &str,
     target: &EventLoopWindowTarget<T>,
-) -> Result<(WebView, Window), Box<dyn std::error::Error>> {
+) -> Result<(WebView, Window, WebContext), Box<dyn std::error::Error>> {
     let window = WindowBuilder::new()
-        .with_title("ล็อกอินให้เสร็จ แล้วปิดหน้าต่างนี้เพื่อบันทึกคุกกี้")
+        .with_title(tr!("ล็อกอินให้เสร็จ แล้วปิดหน้าต่างนี้เพื่อบันทึกคุกกี้", "Log in, then close this window to save the cookies"))
         .with_inner_size(LogicalSize::new(960.0, 760.0))
         .build(target)?;
-    let builder = WebViewBuilder::new()
+    // Windows needs a folder of its own for this, as it is set up differently from the main window.
+    let mut context = WebContext::new(Some(data_dir().join("login")));
+    let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url)
         .with_incognito(true)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Allow);
@@ -256,16 +366,16 @@ fn open_login<T: 'static>(
         use dioxus::desktop::{tao::platform::unix::WindowExtUnix, wry::WebViewBuilderExtUnix};
         builder.build_gtk(window.default_vbox().ok_or("no GTK container")?)?
     };
-    Ok((webview, window))
+    Ok((webview, window, context))
 }
 
 fn save_cookies(webview: &WebView) -> LoginResult {
-    let cookies = webview.cookies().map_err(|e| format!("อ่านคุกกี้ไม่ได้: {e}"))?;
+    let cookies = webview.cookies().map_err(|e| tr!("อ่านคุกกี้ไม่ได้: {e}", "Could not read the cookies: {e}"))?;
     if cookies.is_empty() {
-        return Err("ไม่พบคุกกี้ ยังไม่ได้ล็อกอิน".into());
+        return Err(tr!("ไม่พบคุกกี้ ยังไม่ได้ล็อกอิน", "No cookies found: not logged in"));
     }
     write_private(&login_cookies(), netscape_cookies(&cookies).as_bytes())
-        .map_err(|e| format!("บันทึกคุกกี้ไม่ได้: {e}"))?;
+        .map_err(|e| tr!("บันทึกคุกกี้ไม่ได้: {e}", "Could not save the cookies: {e}"))?;
     Ok(cookies.len())
 }
 
@@ -296,6 +406,7 @@ struct Settings {
     cookies: String,
     cookie_file: String,
     extra: String,
+    english: bool,
 }
 
 impl Settings {
@@ -313,6 +424,7 @@ impl Settings {
             cookies: text("cookies", "none"),
             cookie_file: text("cookie_file", ""),
             extra: text("extra", ""),
+            english: v["english"].as_bool().unwrap_or(false),
         }
     }
 
@@ -320,7 +432,7 @@ impl Settings {
         let v = json!({
             "folder": self.folder, "audio": self.audio, "audio_format": self.audio_format,
             "height": self.height, "cookies": self.cookies, "cookie_file": self.cookie_file,
-            "extra": self.extra,
+            "extra": self.extra, "english": self.english,
         });
         // Private because the extra arguments may hold a token.
         let _ = write_private(&data_dir().join("settings.json"), v.to_string().as_bytes());
@@ -344,8 +456,8 @@ impl Settings {
             }
         };
         if let Some(file) = file {
-            let data = fs::read(&file).map_err(|_| "ยังไม่มีไฟล์คุกกี้ กรุณาล็อกอินหรือเลือกไฟล์ก่อน".to_string())?;
-            write_private(scratch, &data).map_err(|e| format!("เตรียมไฟล์คุกกี้ไม่ได้: {e}"))?;
+            let data = fs::read(&file).map_err(|_| tr!("ยังไม่มีไฟล์คุกกี้ กรุณาล็อกอินหรือเลือกไฟล์ก่อน", "There is no cookie file yet. Log in or choose a file first."))?;
+            write_private(scratch, &data).map_err(|e| tr!("เตรียมไฟล์คุกกี้ไม่ได้: {e}", "Could not prepare the cookie file: {e}"))?;
             args.extend(["--cookies".into(), scratch.to_string_lossy().into()]);
         }
         args.extend(split_args(&self.extra)?);
@@ -396,7 +508,7 @@ fn split_args(text: &str) -> Result<Vec<String>, String> {
         }
     }
     out.extend(current);
-    if quote.is_some() { Err("ตัวเลือกเพิ่มเติม: ปิดเครื่องหมายคำพูดไม่ครบ".into()) } else { Ok(out) }
+    if quote.is_some() { Err(tr!("ตัวเลือกเพิ่มเติม: ปิดเครื่องหมายคำพูดไม่ครบ", "Extra options: a quote is not closed")) } else { Ok(out) }
 }
 
 /// {1,2,3,7} -> "1-3,7", so that huge playlists fit on a command line.
@@ -433,7 +545,7 @@ fn duration(v: &Value) -> String {
 
 async fn fetch_info(url: String, whole_playlist: bool, settings: Settings, cancel: Arc<Notify>) -> Result<Option<Info>, String> {
     let scratch = data_dir().join("cookies-check.tmp");
-    let ytdlp = find_tool("yt-dlp").ok_or("ไม่พบ yt-dlp")?;
+    let ytdlp = find_tool("yt-dlp").ok_or_else(|| tr!("ไม่พบ yt-dlp", "yt-dlp was not found"))?;
     let mut cmd = command(ytdlp);
     cmd.args(settings.common_args(&scratch, whole_playlist)?);
     cmd.args(["--flat-playlist", "-J", "--", &url]);
@@ -450,8 +562,8 @@ async fn fetch_info(url: String, whole_playlist: bool, settings: Settings, cance
     if matches!(outcome.map_err(|e| e.to_string())?, Outcome::Cancelled) {
         return Ok(None);
     }
-    let v = data.ok_or(if error.is_empty() { "อ่านข้อมูลลิงก์ไม่ได้".into() } else { error })?;
-    let title = |v: &Value| v["title"].as_str().or(v["id"].as_str()).unwrap_or("(ไม่มีชื่อ)").to_string();
+    let v = data.ok_or_else(|| if error.is_empty() { tr!("อ่านข้อมูลลิงก์ไม่ได้", "Could not read this link") } else { error })?;
+    let title = |v: &Value| v["title"].as_str().or(v["id"].as_str()).map_or_else(|| tr!("(ไม่มีชื่อ)", "(untitled)"), str::to_string);
     let entries = v["entries"].as_array().map(|list| list.iter().map(|e| (title(e), duration(e))).collect());
     Ok(Some(Info { url, whole_playlist, title: title(&v), entries }))
 }
@@ -491,7 +603,7 @@ impl Job {
             if let [index, total, percent, speed, eta] = f[..] {
                 self.percent = percent.trim_end_matches('%').parse().unwrap_or(self.percent);
                 self.position = if index.is_empty() { String::new() } else { format!("{index}/{total}") };
-                self.detail = format!("{speed} · เหลือ {eta}");
+                self.detail = tr!("{speed} · เหลือ {eta}", "{speed} · {eta} left");
             }
         } else if let Some(title) = line.strip_prefix("@T|") {
             self.title = title.into();
@@ -503,7 +615,7 @@ impl Job {
                 self.errors += 1;
                 self.message = line.clone();
             } else if line.starts_with("[ExtractAudio]") || line.starts_with("[Merger]") {
-                self.detail = "กำลังแปลงไฟล์…".into();
+                self.detail = tr!("กำลังแปลงไฟล์…", "Converting…");
             }
             if self.log.len() >= LOG_LINES {
                 self.log.remove(0);
@@ -526,7 +638,7 @@ async fn run_job(mut jobs: Signal<Vec<Job>>, id: usize) {
 
     let scratch = data_dir().join("cookies-download.tmp");
     let result = async {
-        let mut cmd = command(find_tool("yt-dlp").ok_or("ไม่พบ yt-dlp")?);
+        let mut cmd = command(find_tool("yt-dlp").ok_or_else(|| tr!("ไม่พบ yt-dlp", "yt-dlp was not found"))?);
         cmd.args(job.settings.download_args(job.items.as_deref()));
         // The user's extra arguments come later, so they can override our defaults.
         cmd.args(job.settings.common_args(&scratch, job.whole_playlist)?);
@@ -569,7 +681,7 @@ fn App() -> Element {
     let mut login_url = use_signal(|| LOGIN_PAGE.to_string());
     let mut logging_in = use_signal(|| false);
     let mut has_login = use_signal(|| login_cookies().is_file());
-    let mut installing = use_signal(|| false);
+    let mut installing = use_signal(|| None::<String>);
     let mut missing = use_signal(missing_tools);
     let mut jobs = use_signal(Vec::<Job>::new);
     let mut next_id = use_signal(|| 0usize);
@@ -587,12 +699,31 @@ fn App() -> Element {
         }
     });
 
+    let mut install = move |update: bool| {
+        installing.set(Some(String::new()));
+        spawn(async move {
+            match install_tools(update, |text| installing.set(Some(text))).await {
+                Ok(()) if update => notice.set(tr!("yt-dlp เป็นเวอร์ชันล่าสุดแล้ว", "yt-dlp is now the latest version")),
+                Ok(()) => {}
+                Err(e) => notice.set(tr!("ดาวน์โหลดเครื่องมือไม่สำเร็จ: {e}", "Could not download the tools: {e}")),
+            }
+            missing.set(missing_tools());
+            installing.set(None);
+        });
+    };
+    // First start: bring in everything that is not there yet.
+    use_hook(|| {
+        if !missing.peek().is_empty() {
+            install(false);
+        }
+    });
+
     let valid_url = move || -> Option<String> {
         let u = url.peek().trim().to_string();
         if u.starts_with("http://") || u.starts_with("https://") {
             return Some(u);
         }
-        notice.set("กรุณาใส่ลิงก์ที่ขึ้นต้นด้วย http:// หรือ https://".into());
+        notice.set(tr!("กรุณาใส่ลิงก์ที่ขึ้นต้นด้วย http:// หรือ https://", "Enter a link that starts with http:// or https://"));
         None
     };
     let valid_url = Rc::new(RefCell::new(valid_url));
@@ -630,7 +761,7 @@ fn App() -> Element {
             if let Some(entries) = &i.entries {
                 let picked = selected.peek();
                 if picked.is_empty() {
-                    notice.set("ยังไม่ได้เลือกรายการใน playlist".into());
+                    notice.set(tr!("ยังไม่ได้เลือกรายการใน playlist", "No playlist items are selected"));
                     return;
                 }
                 items = (picked.len() < entries.len()).then(|| ranges(&picked));
@@ -662,7 +793,7 @@ fn App() -> Element {
     let login = move |_| {
         let target = login_url.peek().trim().to_string();
         if !target.starts_with("https://") && !target.starts_with("http://") {
-            notice.set("ลิงก์หน้าล็อกอินต้องขึ้นต้นด้วย https://".into());
+            notice.set(tr!("ลิงก์หน้าล็อกอินต้องขึ้นต้นด้วย https://", "The login page link must start with https://"));
             return;
         }
         let (tx, rx) = oneshot::channel();
@@ -672,7 +803,7 @@ fn App() -> Element {
             match rx.await {
                 Ok(Ok(count)) => {
                     has_login.set(true);
-                    notice.set(format!("บันทึกคุกกี้แล้ว {count} รายการ"));
+                    notice.set(tr!("บันทึกคุกกี้แล้ว {count} รายการ", "Saved {count} cookies"));
                 }
                 Ok(Err(e)) => notice.set(e),
                 Err(_) => {}
@@ -682,77 +813,66 @@ fn App() -> Element {
     };
 
     let s = settings.read().clone();
-    let tools = missing.read().clone();
-    let no_ytdlp = tools.contains(&"yt-dlp");
+    ENGLISH.store(s.english, Ordering::Relaxed);
+    let tools = missing.read().join(", ");
+    let not_ready = installing.read().is_some() || find_tool("yt-dlp").is_none();
 
     rsx! {
         style { {CSS} }
         header {
             h1 { "ez-ytdlp" }
-            button {
-                class: if no_ytdlp { "primary" } else { "ghost" },
-                disabled: installing() || jobs.read().iter().any(|j| j.status == Status::Running),
-                onclick: move |_| {
-                    installing.set(true);
-                    spawn(async move {
-                        notice.set(match install_ytdlp().await {
-                            Ok(()) => "ติดตั้ง yt-dlp เวอร์ชันล่าสุดแล้ว".into(),
-                            Err(e) => e,
-                        });
-                        missing.set(missing_tools());
-                        installing.set(false);
-                    });
-                },
-                if installing() { "กำลังติดตั้ง…" } else if no_ytdlp { "ติดตั้ง yt-dlp" } else { "อัปเดต yt-dlp" }
+            div { class: "row",
+                button { class: "ghost", onclick: move |_| { let en = settings.peek().english; settings.write().english = !en; },
+                    if s.english { "ไทย" } else { "English" }
+                }
+                button {
+                    class: "ghost",
+                    disabled: installing.read().is_some() || checking.read().is_some() || jobs.read().iter().any(|j| j.status == Status::Running),
+                    onclick: move |_| install(true),
+                    {tr!("อัปเดต yt-dlp", "Update yt-dlp")}
+                }
             }
         }
 
-        if no_ytdlp { p { class: "warn", "ยังไม่มี yt-dlp ในเครื่อง กดปุ่ม “ติดตั้ง yt-dlp” ด้านบนก่อนใช้งาน" } }
-        if tools.contains(&"ffmpeg") {
-            p { class: "warn",
-                "ไม่พบ ffmpeg ซึ่งจำเป็นต่อการแปลงเสียงและรวมวิดีโอความละเอียดสูง ติดตั้งด้วย "
-                code {
-                    if cfg!(windows) { "winget install Gyan.FFmpeg" }
-                    else if cfg!(target_os = "macos") { "brew install ffmpeg" }
-                    else { "sudo apt install ffmpeg" }
-                }
-                " แล้วเปิดโปรแกรมใหม่"
+        if let Some(progress) = installing.read().as_ref() {
+            p { class: "warn", {tr!("กำลังดาวน์โหลดเครื่องมือ: {progress}", "Downloading tools: {progress}")} }
+        } else if !tools.is_empty() {
+            div { class: "warn row",
+                span { class: "grow", {tr!("ยังไม่มีเครื่องมือ: {tools}", "Missing tools: {tools}")} }
+                button { onclick: move |_| install(false), {tr!("ลองดาวน์โหลดอีกครั้ง", "Try downloading again")} }
             }
-        }
-        if tools.contains(&"deno") {
-            p { class: "warn", "ไม่พบ Deno หรือ Node.js วิดีโอ YouTube บางรายการอาจโหลดไม่ได้ (ติดตั้งจาก deno.com)" }
         }
 
         section {
             div { class: "row",
                 input {
-                    class: "grow", placeholder: "วางลิงก์วิดีโอ เพลง หรือ playlist", autofocus: true,
+                    class: "grow", placeholder: tr!("วางลิงก์วิดีโอ เพลง หรือ playlist", "Paste a video, song or playlist link"), autofocus: true,
                     oninput: move |e| url.set(e.value()),
                 }
                 if let Some(cancel) = checking() {
-                    button { onclick: move |_| cancel.notify_one(), "หยุดตรวจสอบ" }
+                    button { onclick: move |_| cancel.notify_one(), {tr!("หยุดตรวจสอบ", "Stop checking")} }
                 } else {
-                    button { disabled: no_ytdlp, onclick: check, "ตรวจสอบลิงก์" }
+                    button { disabled: not_ready, onclick: check, {tr!("ตรวจสอบลิงก์", "Check link")} }
                 }
             }
             label { class: "check",
                 input { r#type: "checkbox", checked: whole_playlist(), onchange: move |e| whole_playlist.set(e.checked()) }
-                "โหลดทั้ง playlist ถ้าลิงก์มี playlist อยู่ด้วย"
+                {tr!("โหลดทั้ง playlist ถ้าลิงก์มี playlist อยู่ด้วย", "Download the whole playlist if the link has one")}
             }
             div { class: "row",
                 div { class: "tabs",
-                    button { class: if !s.audio { "on" }, onclick: move |_| settings.write().audio = false, "วิดีโอ" }
-                    button { class: if s.audio { "on" }, onclick: move |_| settings.write().audio = true, "เสียง" }
+                    button { class: if !s.audio { "on" }, onclick: move |_| settings.write().audio = false, {tr!("วิดีโอ", "Video")} }
+                    button { class: if s.audio { "on" }, onclick: move |_| settings.write().audio = true, {tr!("เสียง", "Audio")} }
                 }
                 if s.audio {
-                    select { aria_label: "รูปแบบเสียง", onchange: move |e| settings.write().audio_format = e.value(),
-                        for (value, label) in [("mp3", "MP3"), ("m4a", "M4A"), ("opus", "Opus"), ("flac", "FLAC"), ("best", "ต้นฉบับ (ไม่แปลง)")] {
+                    select { aria_label: tr!("รูปแบบเสียง", "Audio format"), onchange: move |e| settings.write().audio_format = e.value(),
+                        for (value, label) in [("mp3", "MP3".to_string()), ("m4a", "M4A".into()), ("opus", "Opus".into()), ("flac", "FLAC".into()), ("best", tr!("ต้นฉบับ (ไม่แปลง)", "Original (not converted)"))] {
                             option { value, selected: s.audio_format == value, {label} }
                         }
                     }
                 } else {
-                    select { aria_label: "ความละเอียด", onchange: move |e| settings.write().height = e.value(),
-                        for (value, label) in [("best", "ชัดที่สุด"), ("2160", "4K"), ("1440", "1440p"), ("1080", "1080p"), ("720", "720p"), ("480", "480p"), ("360", "360p")] {
+                    select { aria_label: tr!("ความละเอียด", "Resolution"), onchange: move |e| settings.write().height = e.value(),
+                        for (value, label) in [("best", tr!("ชัดที่สุด", "Best")), ("2160", "4K".into()), ("1440", "1440p".into()), ("1080", "1080p".into()), ("720", "720p".into()), ("480", "480p".into()), ("360", "360p".into())] {
                             option { value, selected: s.height == value, {label} }
                         }
                     }
@@ -765,10 +885,10 @@ fn App() -> Element {
                             settings.write().folder = dir.path().to_string_lossy().into();
                         }
                     },
-                    "เลือกโฟลเดอร์"
+                    {tr!("เลือกโฟลเดอร์", "Choose folder")}
                 }
             }
-            button { class: "primary wide", disabled: no_ytdlp, onclick: download, "ดาวน์โหลด" }
+            button { class: "primary wide", disabled: not_ready, onclick: download, {tr!("ดาวน์โหลด", "Download")} }
             if !notice.read().is_empty() { p { class: "notice", "{notice}" } }
         }
 
@@ -777,9 +897,9 @@ fn App() -> Element {
                 h2 { "{i.title}" }
                 if let Some(entries) = &i.entries {
                     div { class: "row",
-                        span { class: "grow muted", "เลือก {selected.read().len()} จาก {entries.len()} รายการ" }
-                        button { class: "ghost", onclick: { let n = entries.len(); move |_| selected.set((1..=n).collect()) }, "เลือกทั้งหมด" }
-                        button { class: "ghost", onclick: move |_| selected.write().clear(), "ไม่เลือกเลย" }
+                        span { class: "grow muted", {tr!("เลือก {} จาก {} รายการ", "{} of {} selected", selected.read().len(), entries.len())} }
+                        button { class: "ghost", onclick: { let n = entries.len(); move |_| selected.set((1..=n).collect()) }, {tr!("เลือกทั้งหมด", "Select all")} }
+                        button { class: "ghost", onclick: move |_| selected.write().clear(), {tr!("ไม่เลือกเลย", "Select none")} }
                     }
                     div { class: "entries",
                         for (n, (title, length)) in entries.iter().enumerate().map(|(n, e)| (n + 1, e)) {
@@ -801,71 +921,71 @@ fn App() -> Element {
         }
 
         details { class: "card", open: s.cookies != "none",
-            summary { "ล็อกอิน / คุกกี้" }
+            summary { {tr!("ล็อกอิน / คุกกี้", "Login / cookies")} }
             div { class: "row",
-                select { class: "grow", aria_label: "แหล่งคุกกี้", onchange: move |e| settings.write().cookies = e.value(),
-                    option { value: "none", selected: s.cookies == "none", "ไม่ใช้คุกกี้" }
-                    option { value: "login", selected: s.cookies == "login", "ล็อกอินในโปรแกรม" }
-                    option { value: "file", selected: s.cookies == "file", "ใช้ไฟล์ cookies.txt" }
-                    for b in BROWSERS { option { value: b, selected: s.cookies == b, "ดึงจากเบราว์เซอร์: {b}" } }
+                select { class: "grow", aria_label: tr!("แหล่งคุกกี้", "Cookie source"), onchange: move |e| settings.write().cookies = e.value(),
+                    option { value: "none", selected: s.cookies == "none", {tr!("ไม่ใช้คุกกี้", "No cookies")} }
+                    option { value: "login", selected: s.cookies == "login", {tr!("ล็อกอินในโปรแกรม", "Log in inside this app")} }
+                    option { value: "file", selected: s.cookies == "file", {tr!("ใช้ไฟล์ cookies.txt", "Use a cookies.txt file")} }
+                    for b in BROWSERS { option { value: b, selected: s.cookies == b, {tr!("ดึงจากเบราว์เซอร์: {b}", "From browser: {b}")} } }
                 }
             }
             if s.cookies == "login" {
                 div { class: "row",
-                    input { class: "grow", aria_label: "ลิงก์หน้าล็อกอิน", initial_value: LOGIN_PAGE, oninput: move |e| login_url.set(e.value()) }
+                    input { class: "grow", aria_label: tr!("ลิงก์หน้าล็อกอิน", "Login page link"), initial_value: LOGIN_PAGE, oninput: move |e| login_url.set(e.value()) }
                     button { class: "primary", disabled: logging_in(), onclick: login,
-                        if logging_in() { "รอปิดหน้าต่าง…" } else if has_login() { "ล็อกอินใหม่" } else { "เปิดหน้าล็อกอิน" }
+                        if logging_in() { {tr!("รอปิดหน้าต่าง…", "Waiting for the window…")} } else if has_login() { {tr!("ล็อกอินใหม่", "Log in again")} } else { {tr!("เปิดหน้าล็อกอิน", "Open login page")} }
                     }
                     if has_login() {
                         button {
                             onclick: move |_| {
                                 match fs::remove_file(login_cookies()) {
-                                    Ok(()) => notice.set("ลบคุกกี้ที่บันทึกไว้แล้ว".into()),
-                                    Err(e) => notice.set(format!("ลบคุกกี้ไม่ได้: {e}")),
+                                    Ok(()) => notice.set(tr!("ลบคุกกี้ที่บันทึกไว้แล้ว", "Deleted the saved cookies")),
+                                    Err(e) => notice.set(tr!("ลบคุกกี้ไม่ได้: {e}", "Could not delete the cookies: {e}")),
                                 }
                                 has_login.set(login_cookies().is_file());
                             },
-                            "ลบคุกกี้"
+                            {tr!("ลบคุกกี้", "Delete cookies")}
                         }
                     }
                 }
                 p { class: "muted",
-                    if has_login() { "มีคุกกี้บันทึกไว้แล้ว " }
-                    "ล็อกอินให้เสร็จแล้วปิดหน้าต่าง โปรแกรมจะบันทึกคุกกี้ให้เอง ใช้กับเว็บอื่นได้โดยเปลี่ยนลิงก์ ถ้า Google ไม่ยอมให้ล็อกอิน ให้ดึงจาก Firefox หรือใช้ไฟล์ cookies.txt แทน"
+                    if has_login() { {tr!("มีคุกกี้บันทึกไว้แล้ว ", "Cookies are saved. ")} }
+                    {tr!("ล็อกอินให้เสร็จแล้วปิดหน้าต่าง โปรแกรมจะบันทึกคุกกี้ให้เอง ใช้กับเว็บอื่นได้โดยเปลี่ยนลิงก์ ถ้า Google ไม่ยอมให้ล็อกอิน ให้ดึงจาก Firefox หรือใช้ไฟล์ cookies.txt แทน", "Log in, then close the window and the cookies are saved for you. Change the link to log in to another site. If Google refuses the login, take the cookies from Firefox or use a cookies.txt file.")}
                 }
             } else if s.cookies == "file" {
                 div { class: "row",
-                    span { class: "path grow", if s.cookie_file.is_empty() { "ยังไม่ได้เลือกไฟล์" } else { "{s.cookie_file}" } }
+                    span { class: "path grow", if s.cookie_file.is_empty() { {tr!("ยังไม่ได้เลือกไฟล์", "No file chosen")} } else { "{s.cookie_file}" } }
                     button {
                         onclick: move |_| async move {
                             if let Some(file) = rfd::AsyncFileDialog::new().add_filter("cookies.txt", &["txt"]).pick_file().await {
                                 settings.write().cookie_file = file.path().to_string_lossy().into();
                             }
                         },
-                        "เลือกไฟล์"
+                        {tr!("เลือกไฟล์", "Choose file")}
                     }
                 }
             } else if s.cookies != "none" {
-                p { class: "muted", "ต้องล็อกอินเว็บนั้นในเบราว์เซอร์ไว้ก่อน บน Windows แนะนำ Firefox เพราะ Chrome และ Edge เข้ารหัสคุกกี้ไว้" }
+                p { class: "muted", {tr!("ต้องล็อกอินเว็บนั้นในเบราว์เซอร์ไว้ก่อน บน Windows แนะนำ Firefox เพราะ Chrome และ Edge เข้ารหัสคุกกี้ไว้", "Log in to the site in that browser first. On Windows use Firefox, because Chrome and Edge encrypt their cookies.")} }
             }
         }
 
         details { class: "card", open: !s.extra.is_empty(),
-            summary { "ตัวเลือกเพิ่มเติมของ yt-dlp" }
+            summary { {tr!("ตัวเลือกเพิ่มเติมของ yt-dlp", "Extra yt-dlp options")} }
             input {
-                class: "full", placeholder: "เช่น --add-headers \"Authorization:Bearer TOKEN\"",
+                class: "full", placeholder: tr!("เช่น --add-headers \"Authorization:Bearer TOKEN\"", "e.g. --add-headers \"Authorization:Bearer TOKEN\""),
                 initial_value: "{initial_extra}", oninput: move |e| settings.write().extra = e.value(),
             }
-            p { class: "muted", "ค่าที่ใส่จะถูกบันทึกไว้ในเครื่องนี้" }
+            p { class: "muted", {tr!("ค่าที่ใส่จะถูกบันทึกไว้ในเครื่องนี้", "What you enter is saved on this computer")} }
         }
 
         if !jobs.read().is_empty() {
             section {
                 div { class: "row",
-                    h2 { class: "grow", "รายการดาวน์โหลด" }
+                    h2 { class: "grow", {tr!("รายการดาวน์โหลด", "Downloads")} }
                     button { class: "ghost",
                         onclick: move |_| jobs.write().retain(|j| matches!(j.status, Status::Queued | Status::Running)),
-                        "ล้างที่จบแล้ว"
+                        {tr!("ล้างที่จบแล้ว", "Clear finished")}
                     }
                 }
                 for job in jobs.read().iter().rev() { JobRow { key: "{job.id}", job: job.clone(), jobs } }
@@ -884,12 +1004,12 @@ impl PartialEq for Job {
 #[component]
 fn JobRow(job: Job, mut jobs: Signal<Vec<Job>>) -> Element {
     let (class, status) = match job.status {
-        Status::Queued => ("muted", "รอคิว".to_string()),
-        Status::Running => ("muted", "กำลังโหลด".to_string()),
-        Status::Done => ("ok", format!("เสร็จแล้ว {} ไฟล์", job.finished)),
-        Status::Failed if job.finished > 0 => ("bad", format!("สำเร็จ {} ไฟล์ ผิดพลาด {}", job.finished, job.errors)),
-        Status::Failed => ("bad", "ไม่สำเร็จ".to_string()),
-        Status::Cancelled => ("muted", "ยกเลิกแล้ว".to_string()),
+        Status::Queued => ("muted", tr!("รอคิว", "Queued")),
+        Status::Running => ("muted", tr!("กำลังโหลด", "Downloading")),
+        Status::Done => ("ok", tr!("เสร็จแล้ว {} ไฟล์", "Done, {} file(s)", job.finished)),
+        Status::Failed if job.finished > 0 => ("bad", tr!("สำเร็จ {} ไฟล์ ผิดพลาด {}", "{} file(s) done, {} failed", job.finished, job.errors)),
+        Status::Failed => ("bad", tr!("ไม่สำเร็จ", "Failed")),
+        Status::Cancelled => ("muted", tr!("ยกเลิกแล้ว", "Cancelled")),
     };
     let id = job.id;
     let active = matches!(job.status, Status::Queued | Status::Running);
@@ -905,24 +1025,16 @@ fn JobRow(job: Job, mut jobs: Signal<Vec<Job>>) -> Element {
                                 if j.status == Status::Queued { j.status = Status::Cancelled; } else { j.cancel.notify_one(); }
                             }
                         },
-                        "ยกเลิก"
+                        {tr!("ยกเลิก", "Cancel")}
                     }
                 }
             }
             progress { max: "100", value: "{job.percent}" }
             div { class: "row muted", span { "{job.position}" } span { "{job.detail}" } }
             if job.status == Status::Failed { p { class: "bad", "{job.message}" } }
-            if !job.log.is_empty() { details { summary { "บันทึกการทำงาน" } pre { {job.log.join("\n")} } } }
+            if !job.log.is_empty() { details { summary { {tr!("บันทึกการทำงาน", "Log")} } pre { {job.log.join("\n")} } } }
         }
     }
-}
-
-fn missing_tools() -> Vec<&'static str> {
-    let mut missing: Vec<_> = ["yt-dlp", "ffmpeg", "deno"].into_iter().filter(|t| find_tool(t).is_none()).collect();
-    if find_tool("node").is_some() {
-        missing.retain(|t| *t != "deno");
-    }
-    missing
 }
 
 const CSS: &str = r#"
