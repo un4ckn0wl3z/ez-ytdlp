@@ -20,7 +20,7 @@ use dioxus::desktop::{
     tao::{
         event::{Event, WindowEvent},
         event_loop::EventLoopWindowTarget,
-        window::Window,
+        window::{ResizeDirection, Window},
     },
     wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, cookie::Cookie},
 };
@@ -49,12 +49,23 @@ macro_rules! tr {
 }
 
 fn main() {
+    let window = WindowBuilder::new()
+        .with_title("ez-ytdlp")
+        .with_inner_size(LogicalSize::new(860.0, 780.0))
+        .with_min_inner_size(LogicalSize::new(620.0, 420.0));
+    // The app draws its own title bar. macOS keeps its three round buttons on top of ours.
+    #[cfg(target_os = "macos")]
+    let window = {
+        use dioxus::desktop::tao::platform::macos::WindowBuilderExtMacOS;
+        window.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let window = window.with_decorations(false);
+    #[cfg(windows)]
+    let window = dioxus::desktop::tao::platform::windows::WindowBuilderExtWindows::with_undecorated_shadow(window, true);
+
     let mut config = Config::new()
-        .with_window(
-            WindowBuilder::new()
-                .with_title("ez-ytdlp")
-                .with_inner_size(LogicalSize::new(860.0, 780.0)),
-        )
+        .with_window(window)
         .with_data_directory(data_dir().join("webview"))
         .with_background_color((20, 22, 28, 255))
         .with_custom_event_handler(login_event_handler);
@@ -1001,185 +1012,263 @@ fn App() -> Element {
 
     rsx! {
         style { {CSS} }
-        header {
-            h1 { "ez-ytdlp " small { class: "muted", "v{VERSION_LABEL}" } }
-            div { class: "row",
-                button { class: "ghost", onclick: move |_| { let en = settings.peek().english; settings.write().english = !en; },
-                    if s.english { "ไทย" } else { "English" }
-                }
-                button {
-                    class: "ghost",
-                    disabled: busy,
-                    onclick: move |_| install(true),
-                    {tr!("อัปเดต yt-dlp", "Update yt-dlp")}
-                }
+        TitleBar {
+            button { class: "ghost", onclick: move |_| { let en = settings.peek().english; settings.write().english = !en; },
+                if s.english { "ไทย" } else { "English" }
+            }
+            button {
+                class: "ghost",
+                disabled: busy,
+                onclick: move |_| install(true),
+                {tr!("อัปเดต yt-dlp", "Update yt-dlp")}
             }
         }
 
-        if let Some(progress) = installing.read().as_ref() {
-            p { class: "warn", {tr!("กำลังดาวน์โหลด: {progress}", "Downloading: {progress}")} }
-        } else if !tools.is_empty() {
-            div { class: "warn row",
-                span { class: "grow", {tr!("ยังไม่มีเครื่องมือ: {tools}", "Missing tools: {tools}")} }
-                button { onclick: move |_| install(false), {tr!("ลองดาวน์โหลดอีกครั้ง", "Try downloading again")} }
+        main {
+            if let Some(progress) = installing.read().as_ref() {
+                p { class: "warn", {tr!("กำลังดาวน์โหลด: {progress}", "Downloading: {progress}")} }
+            } else if !tools.is_empty() {
+                div { class: "warn row",
+                    span { class: "grow", {tr!("ยังไม่มีเครื่องมือ: {tools}", "Missing tools: {tools}")} }
+                    button { onclick: move |_| install(false), {tr!("ลองดาวน์โหลดอีกครั้ง", "Try downloading again")} }
+                }
             }
-        }
 
-        if let Some(version) = newer.read().clone().filter(|_| installing.read().is_none()) {
-            div { class: "update row",
-                span { class: "grow", {tr!("มี ez-ytdlp {version} ให้อัปเดตแล้ว", "ez-ytdlp {version} is available")} }
-                button { class: "primary", disabled: busy, onclick: move |_| update(version.clone()),
-                    {tr!("อัปเดตและเปิดใหม่", "Update and restart")}
-                }
-            }
-        }
-
-        section {
-            div { class: "row",
-                input {
-                    class: "grow", placeholder: tr!("วางลิงก์วิดีโอ เพลง หรือ playlist", "Paste a video, song or playlist link"), autofocus: true,
-                    oninput: move |e| url.set(e.value()),
-                }
-                if let Some(cancel) = checking() {
-                    button { onclick: move |_| cancel.notify_one(), {tr!("หยุดตรวจสอบ", "Stop checking")} }
-                } else {
-                    button { disabled: not_ready, onclick: check, {tr!("ตรวจสอบลิงก์", "Check link")} }
-                }
-            }
-            label { class: "check",
-                input { r#type: "checkbox", checked: whole_playlist(), onchange: move |e| whole_playlist.set(e.checked()) }
-                {tr!("โหลดทั้ง playlist ถ้าลิงก์มี playlist อยู่ด้วย", "Download the whole playlist if the link has one")}
-            }
-            div { class: "row",
-                div { class: "tabs",
-                    button { class: if !s.audio { "on" }, onclick: move |_| settings.write().audio = false, {tr!("วิดีโอ", "Video")} }
-                    button { class: if s.audio { "on" }, onclick: move |_| settings.write().audio = true, {tr!("เสียง", "Audio")} }
-                }
-                if s.audio {
-                    select { aria_label: tr!("รูปแบบเสียง", "Audio format"), onchange: move |e| settings.write().audio_format = e.value(),
-                        for (value, label) in [("mp3", "MP3".to_string()), ("m4a", "M4A".into()), ("opus", "Opus".into()), ("flac", "FLAC".into()), ("best", tr!("ต้นฉบับ (ไม่แปลง)", "Original (not converted)"))] {
-                            option { value, selected: s.audio_format == value, {label} }
-                        }
-                    }
-                } else {
-                    select { aria_label: tr!("ความละเอียด", "Resolution"), onchange: move |e| settings.write().height = e.value(),
-                        for (value, label) in [("best", tr!("ชัดที่สุด", "Best")), ("2160", "4K".into()), ("1440", "1440p".into()), ("1080", "1080p".into()), ("720", "720p".into()), ("480", "480p".into()), ("360", "360p".into())] {
-                            option { value, selected: s.height == value, {label} }
-                        }
+            if let Some(version) = newer.read().clone().filter(|_| installing.read().is_none()) {
+                div { class: "update row",
+                    span { class: "grow", {tr!("มี ez-ytdlp {version} ให้อัปเดตแล้ว", "ez-ytdlp {version} is available")} }
+                    button { class: "primary", disabled: busy, onclick: move |_| update(version.clone()),
+                        {tr!("อัปเดตและเปิดใหม่", "Update and restart")}
                     }
                 }
-                span { class: "path grow", title: "{s.folder}", "{s.folder}" }
-                button {
-                    onclick: move |_| async move {
-                        let picker = rfd::AsyncFileDialog::new().set_directory(&settings.peek().folder);
-                        if let Some(dir) = picker.pick_folder().await {
-                            settings.write().folder = dir.path().to_string_lossy().into();
-                        }
-                    },
-                    {tr!("เลือกโฟลเดอร์", "Choose folder")}
-                }
             }
-            button { class: "primary wide", disabled: not_ready, onclick: download, {tr!("ดาวน์โหลด", "Download")} }
-            if !notice.read().is_empty() { p { class: "notice", "{notice}" } }
-        }
 
-        if let Some(i) = info.read().as_ref() {
             section {
-                h2 { "{i.title}" }
-                if let Some(entries) = &i.entries {
-                    div { class: "row",
-                        span { class: "grow muted", {tr!("เลือก {} จาก {} รายการ", "{} of {} selected", selected.read().len(), entries.len())} }
-                        button { class: "ghost", onclick: { let n = entries.len(); move |_| selected.set((1..=n).collect()) }, {tr!("เลือกทั้งหมด", "Select all")} }
-                        button { class: "ghost", onclick: move |_| selected.write().clear(), {tr!("ไม่เลือกเลย", "Select none")} }
+                div { class: "row",
+                    input {
+                        class: "grow", placeholder: tr!("วางลิงก์วิดีโอ เพลง หรือ playlist", "Paste a video, song or playlist link"), autofocus: true,
+                        oninput: move |e| url.set(e.value()),
                     }
-                    div { class: "entries",
-                        for (n, (title, length)) in entries.iter().enumerate().map(|(n, e)| (n + 1, e)) {
-                            label { key: "{n}", class: "check",
-                                input {
-                                    r#type: "checkbox", checked: selected.read().contains(&n),
-                                    onchange: move |e| {
-                                        if e.checked() { selected.write().insert(n); } else { selected.write().remove(&n); }
-                                    },
-                                }
-                                span { class: "muted num", "{n}" }
-                                span { class: "grow clip", "{title}" }
-                                span { class: "muted", "{length}" }
+                    if let Some(cancel) = checking() {
+                        button { onclick: move |_| cancel.notify_one(), {tr!("หยุดตรวจสอบ", "Stop checking")} }
+                    } else {
+                        button { disabled: not_ready, onclick: check, {tr!("ตรวจสอบลิงก์", "Check link")} }
+                    }
+                }
+                label { class: "check",
+                    input { r#type: "checkbox", checked: whole_playlist(), onchange: move |e| whole_playlist.set(e.checked()) }
+                    {tr!("โหลดทั้ง playlist ถ้าลิงก์มี playlist อยู่ด้วย", "Download the whole playlist if the link has one")}
+                }
+                div { class: "row",
+                    div { class: "tabs",
+                        button { class: if !s.audio { "on" }, onclick: move |_| settings.write().audio = false, {tr!("วิดีโอ", "Video")} }
+                        button { class: if s.audio { "on" }, onclick: move |_| settings.write().audio = true, {tr!("เสียง", "Audio")} }
+                    }
+                    if s.audio {
+                        select { aria_label: tr!("รูปแบบเสียง", "Audio format"), onchange: move |e| settings.write().audio_format = e.value(),
+                            for (value, label) in [("mp3", "MP3".to_string()), ("m4a", "M4A".into()), ("opus", "Opus".into()), ("flac", "FLAC".into()), ("best", tr!("ต้นฉบับ (ไม่แปลง)", "Original (not converted)"))] {
+                                option { value, selected: s.audio_format == value, {label} }
+                            }
+                        }
+                    } else {
+                        select { aria_label: tr!("ความละเอียด", "Resolution"), onchange: move |e| settings.write().height = e.value(),
+                            for (value, label) in [("best", tr!("ชัดที่สุด", "Best")), ("2160", "4K".into()), ("1440", "1440p".into()), ("1080", "1080p".into()), ("720", "720p".into()), ("480", "480p".into()), ("360", "360p".into())] {
+                                option { value, selected: s.height == value, {label} }
                             }
                         }
                     }
-                }
-            }
-        }
-
-        details { class: "card", open: s.cookies != "none",
-            summary { {tr!("ล็อกอิน / คุกกี้", "Login / cookies")} }
-            div { class: "row",
-                select { class: "grow", aria_label: tr!("แหล่งคุกกี้", "Cookie source"), onchange: move |e| settings.write().cookies = e.value(),
-                    option { value: "none", selected: s.cookies == "none", {tr!("ไม่ใช้คุกกี้", "No cookies")} }
-                    option { value: "login", selected: s.cookies == "login", {tr!("ล็อกอินในโปรแกรม", "Log in inside this app")} }
-                    option { value: "file", selected: s.cookies == "file", {tr!("ใช้ไฟล์ cookies.txt", "Use a cookies.txt file")} }
-                    for b in BROWSERS { option { value: b, selected: s.cookies == b, {tr!("ดึงจากเบราว์เซอร์: {b}", "From browser: {b}")} } }
-                }
-            }
-            if s.cookies == "login" {
-                div { class: "row",
-                    input { class: "grow", aria_label: tr!("ลิงก์หน้าล็อกอิน", "Login page link"), initial_value: LOGIN_PAGE, oninput: move |e| login_url.set(e.value()) }
-                    button { class: "primary", disabled: logging_in(), onclick: login,
-                        if logging_in() { {tr!("รอปิดหน้าต่าง…", "Waiting for the window…")} } else if has_login() { {tr!("ล็อกอินใหม่", "Log in again")} } else { {tr!("เปิดหน้าล็อกอิน", "Open login page")} }
-                    }
-                    if has_login() {
-                        button {
-                            onclick: move |_| {
-                                match fs::remove_file(login_cookies()) {
-                                    Ok(()) => notice.set(tr!("ลบคุกกี้ที่บันทึกไว้แล้ว", "Deleted the saved cookies")),
-                                    Err(e) => notice.set(tr!("ลบคุกกี้ไม่ได้: {e}", "Could not delete the cookies: {e}")),
-                                }
-                                has_login.set(login_cookies().is_file());
-                            },
-                            {tr!("ลบคุกกี้", "Delete cookies")}
-                        }
-                    }
-                }
-                p { class: "muted",
-                    if has_login() { {tr!("มีคุกกี้บันทึกไว้แล้ว ", "Cookies are saved. ")} }
-                    {tr!("ล็อกอินให้เสร็จแล้วปิดหน้าต่าง โปรแกรมจะบันทึกคุกกี้ให้เอง ใช้กับเว็บอื่นได้โดยเปลี่ยนลิงก์ ถ้า Google ไม่ยอมให้ล็อกอิน ให้ดึงจาก Firefox หรือใช้ไฟล์ cookies.txt แทน", "Log in, then close the window and the cookies are saved for you. Change the link to log in to another site. If Google refuses the login, take the cookies from Firefox or use a cookies.txt file.")}
-                }
-            } else if s.cookies == "file" {
-                div { class: "row",
-                    span { class: "path grow", if s.cookie_file.is_empty() { {tr!("ยังไม่ได้เลือกไฟล์", "No file chosen")} } else { "{s.cookie_file}" } }
+                    span { class: "path grow", title: "{s.folder}", "{s.folder}" }
                     button {
                         onclick: move |_| async move {
-                            if let Some(file) = rfd::AsyncFileDialog::new().add_filter("cookies.txt", &["txt"]).pick_file().await {
-                                settings.write().cookie_file = file.path().to_string_lossy().into();
+                            let picker = rfd::AsyncFileDialog::new().set_directory(&settings.peek().folder);
+                            if let Some(dir) = picker.pick_folder().await {
+                                settings.write().folder = dir.path().to_string_lossy().into();
                             }
                         },
-                        {tr!("เลือกไฟล์", "Choose file")}
+                        {tr!("เลือกโฟลเดอร์", "Choose folder")}
                     }
                 }
-            } else if s.cookies != "none" {
-                p { class: "muted", {tr!("ต้องล็อกอินเว็บนั้นในเบราว์เซอร์ไว้ก่อน บน Windows แนะนำ Firefox เพราะ Chrome และ Edge เข้ารหัสคุกกี้ไว้", "Log in to the site in that browser first. On Windows use Firefox, because Chrome and Edge encrypt their cookies.")} }
+                button { class: "primary wide", disabled: not_ready, onclick: download, {tr!("ดาวน์โหลด", "Download")} }
+                if !notice.read().is_empty() { p { class: "notice", "{notice}" } }
             }
-        }
 
-        details { class: "card", open: !s.extra.is_empty(),
-            summary { {tr!("ตัวเลือกเพิ่มเติมของ yt-dlp", "Extra yt-dlp options")} }
-            input {
-                class: "full", placeholder: tr!("เช่น --add-headers \"Authorization:Bearer TOKEN\"", "e.g. --add-headers \"Authorization:Bearer TOKEN\""),
-                initial_value: "{initial_extra}", oninput: move |e| settings.write().extra = e.value(),
+            if let Some(i) = info.read().as_ref() {
+                section {
+                    h2 { "{i.title}" }
+                    if let Some(entries) = &i.entries {
+                        div { class: "row",
+                            span { class: "grow muted", {tr!("เลือก {} จาก {} รายการ", "{} of {} selected", selected.read().len(), entries.len())} }
+                            button { class: "ghost", onclick: { let n = entries.len(); move |_| selected.set((1..=n).collect()) }, {tr!("เลือกทั้งหมด", "Select all")} }
+                            button { class: "ghost", onclick: move |_| selected.write().clear(), {tr!("ไม่เลือกเลย", "Select none")} }
+                        }
+                        div { class: "entries",
+                            for (n, (title, length)) in entries.iter().enumerate().map(|(n, e)| (n + 1, e)) {
+                                label { key: "{n}", class: "check",
+                                    input {
+                                        r#type: "checkbox", checked: selected.read().contains(&n),
+                                        onchange: move |e| {
+                                            if e.checked() { selected.write().insert(n); } else { selected.write().remove(&n); }
+                                        },
+                                    }
+                                    span { class: "muted num", "{n}" }
+                                    span { class: "grow clip", "{title}" }
+                                    span { class: "muted", "{length}" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            p { class: "muted", {tr!("ค่าที่ใส่จะถูกบันทึกไว้ในเครื่องนี้", "What you enter is saved on this computer")} }
-        }
 
-        if !jobs.read().is_empty() {
-            section {
+            details { class: "card", open: s.cookies != "none",
+                summary { {tr!("ล็อกอิน / คุกกี้", "Login / cookies")} }
                 div { class: "row",
-                    h2 { class: "grow", {tr!("รายการดาวน์โหลด", "Downloads")} }
-                    button { class: "ghost",
-                        onclick: move |_| jobs.write().retain(|j| matches!(j.status, Status::Queued | Status::Running)),
-                        {tr!("ล้างที่จบแล้ว", "Clear finished")}
+                    select { class: "grow", aria_label: tr!("แหล่งคุกกี้", "Cookie source"), onchange: move |e| settings.write().cookies = e.value(),
+                        option { value: "none", selected: s.cookies == "none", {tr!("ไม่ใช้คุกกี้", "No cookies")} }
+                        option { value: "login", selected: s.cookies == "login", {tr!("ล็อกอินในโปรแกรม", "Log in inside this app")} }
+                        option { value: "file", selected: s.cookies == "file", {tr!("ใช้ไฟล์ cookies.txt", "Use a cookies.txt file")} }
+                        for b in BROWSERS { option { value: b, selected: s.cookies == b, {tr!("ดึงจากเบราว์เซอร์: {b}", "From browser: {b}")} } }
                     }
                 }
-                for job in jobs.read().iter().rev() { JobRow { key: "{job.id}", job: job.clone(), jobs } }
+                if s.cookies == "login" {
+                    div { class: "row",
+                        input { class: "grow", aria_label: tr!("ลิงก์หน้าล็อกอิน", "Login page link"), initial_value: LOGIN_PAGE, oninput: move |e| login_url.set(e.value()) }
+                        button { class: "primary", disabled: logging_in(), onclick: login,
+                            if logging_in() { {tr!("รอปิดหน้าต่าง…", "Waiting for the window…")} } else if has_login() { {tr!("ล็อกอินใหม่", "Log in again")} } else { {tr!("เปิดหน้าล็อกอิน", "Open login page")} }
+                        }
+                        if has_login() {
+                            button {
+                                onclick: move |_| {
+                                    match fs::remove_file(login_cookies()) {
+                                        Ok(()) => notice.set(tr!("ลบคุกกี้ที่บันทึกไว้แล้ว", "Deleted the saved cookies")),
+                                        Err(e) => notice.set(tr!("ลบคุกกี้ไม่ได้: {e}", "Could not delete the cookies: {e}")),
+                                    }
+                                    has_login.set(login_cookies().is_file());
+                                },
+                                {tr!("ลบคุกกี้", "Delete cookies")}
+                            }
+                        }
+                    }
+                    p { class: "muted",
+                        if has_login() { {tr!("มีคุกกี้บันทึกไว้แล้ว ", "Cookies are saved. ")} }
+                        {tr!("ล็อกอินให้เสร็จแล้วปิดหน้าต่าง โปรแกรมจะบันทึกคุกกี้ให้เอง ใช้กับเว็บอื่นได้โดยเปลี่ยนลิงก์ ถ้า Google ไม่ยอมให้ล็อกอิน ให้ดึงจาก Firefox หรือใช้ไฟล์ cookies.txt แทน", "Log in, then close the window and the cookies are saved for you. Change the link to log in to another site. If Google refuses the login, take the cookies from Firefox or use a cookies.txt file.")}
+                    }
+                } else if s.cookies == "file" {
+                    div { class: "row",
+                        span { class: "path grow", if s.cookie_file.is_empty() { {tr!("ยังไม่ได้เลือกไฟล์", "No file chosen")} } else { "{s.cookie_file}" } }
+                        button {
+                            onclick: move |_| async move {
+                                if let Some(file) = rfd::AsyncFileDialog::new().add_filter("cookies.txt", &["txt"]).pick_file().await {
+                                    settings.write().cookie_file = file.path().to_string_lossy().into();
+                                }
+                            },
+                            {tr!("เลือกไฟล์", "Choose file")}
+                        }
+                    }
+                } else if s.cookies != "none" {
+                    p { class: "muted", {tr!("ต้องล็อกอินเว็บนั้นในเบราว์เซอร์ไว้ก่อน บน Windows แนะนำ Firefox เพราะ Chrome และ Edge เข้ารหัสคุกกี้ไว้", "Log in to the site in that browser first. On Windows use Firefox, because Chrome and Edge encrypt their cookies.")} }
+                }
+            }
+
+            details { class: "card", open: !s.extra.is_empty(),
+                summary { {tr!("ตัวเลือกเพิ่มเติมของ yt-dlp", "Extra yt-dlp options")} }
+                input {
+                    class: "full", placeholder: tr!("เช่น --add-headers \"Authorization:Bearer TOKEN\"", "e.g. --add-headers \"Authorization:Bearer TOKEN\""),
+                    initial_value: "{initial_extra}", oninput: move |e| settings.write().extra = e.value(),
+                }
+                p { class: "muted", {tr!("ค่าที่ใส่จะถูกบันทึกไว้ในเครื่องนี้", "What you enter is saved on this computer")} }
+            }
+
+            if !jobs.read().is_empty() {
+                section {
+                    div { class: "row",
+                        h2 { class: "grow", {tr!("รายการดาวน์โหลด", "Downloads")} }
+                        button { class: "ghost",
+                            onclick: move |_| jobs.write().retain(|j| matches!(j.status, Status::Queued | Status::Running)),
+                            {tr!("ล้างที่จบแล้ว", "Clear finished")}
+                        }
+                    }
+                    for job in jobs.read().iter().rev() { JobRow { key: "{job.id}", job: job.clone(), jobs } }
+                }
+            }
+        }
+    }
+}
+
+/// Our own title bar: drag to move, double-click to maximize, and the window buttons. `children`
+/// are extra buttons shown next to them.
+#[component]
+fn TitleBar(children: Element) -> Element {
+    use dioxus::desktop::{use_wry_event_handler, window};
+    use dioxus::html::input_data::MouseButton;
+
+    let native_buttons = cfg!(target_os = "macos");
+    let mut maximized = use_signal(|| false);
+    // The system can change this too, for example with a keyboard shortcut.
+    use_wry_event_handler(move |event, _| {
+        if let Event::WindowEvent { event: WindowEvent::Resized(_), .. } = event {
+            let now = window().is_maximized();
+            if now != *maximized.peek() {
+                maximized.set(now);
+            }
+        }
+    });
+    let mut pressed_at = use_signal(|| None);
+    let label = if maximized() { tr!("คืนขนาด", "Restore") } else { tr!("ขยายเต็มจอ", "Maximize") };
+
+    rsx! {
+        header {
+            class: if native_buttons { "mac" },
+            // Start moving the window only once the mouse has moved: the system takes over the mouse
+            // from then on, which would swallow the second press of a double-click.
+            onmousedown: move |e| {
+                let primary = e.trigger_button() == Some(MouseButton::Primary);
+                pressed_at.set(primary.then(|| e.screen_coordinates()));
+            },
+            onmousemove: move |e| {
+                let Some(start) = *pressed_at.peek() else { return };
+                if !e.held_buttons().contains(MouseButton::Primary) {
+                    pressed_at.set(None);
+                } else if (e.screen_coordinates() - start).length() > 3.0 {
+                    pressed_at.set(None);
+                    window().drag();
+                }
+            },
+            ondoubleclick: move |_| window().toggle_maximized(),
+            h1 { "ez-ytdlp " small { class: "muted", "v{VERSION_LABEL}" } }
+            // Buttons are not part of the drag area.
+            div { class: "row", onmousedown: |e| e.stop_propagation(), ondoubleclick: |e| e.stop_propagation(), {children} }
+            if !native_buttons {
+                div { class: "window-buttons", onmousedown: |e| e.stop_propagation(), ondoubleclick: |e| e.stop_propagation(),
+                    button { title: tr!("ย่อ", "Minimize"), aria_label: tr!("ย่อ", "Minimize"), onclick: |_| window().set_minimized(true),
+                        svg { view_box: "0 0 10 10", path { d: "M0 5.5H10" } }
+                    }
+                    button { title: "{label}", aria_label: "{label}", onclick: |_| window().toggle_maximized(),
+                        svg { view_box: "0 0 10 10",
+                            path { d: if maximized() { "M.5 2.5H7.5V9.5H.5ZM2.5 2.5V.5H9.5V7.5H7.5" } else { "M.5 .5H9.5V9.5H.5Z" } }
+                        }
+                    }
+                    button { class: "close", title: tr!("ปิด", "Close"), aria_label: tr!("ปิด", "Close"), onclick: |_| window().close(),
+                        svg { view_box: "0 0 10 10", path { d: "M.5 .5L9.5 9.5M9.5 .5L.5 9.5" } }
+                    }
+                }
+            }
+        }
+        // Without a system frame the page has to offer the edges for resizing.
+        if !native_buttons && !maximized() {
+            for (class, direction) in [
+                ("n", ResizeDirection::North), ("s", ResizeDirection::South),
+                ("e", ResizeDirection::East), ("w", ResizeDirection::West),
+                ("ne", ResizeDirection::NorthEast), ("nw", ResizeDirection::NorthWest),
+                ("se", ResizeDirection::SouthEast), ("sw", ResizeDirection::SouthWest),
+            ] {
+                div { key: "{class}", class: "edge {class}",
+                    onmousedown: move |e| {
+                        if e.trigger_button() == Some(MouseButton::Primary) {
+                            let _ = window().drag_resize_window(direction);
+                        }
+                    },
+                }
             }
         }
     }
@@ -1231,10 +1320,18 @@ fn JobRow(job: Job, mut jobs: Signal<Vec<Job>>) -> Element {
 const CSS: &str = r#"
 * { box-sizing: border-box; }
 html { color-scheme: dark; }
-body { margin: 0; padding: 20px 24px 40px; background: #14161c; color: #e8eaf0; font: 15px/1.5 system-ui, "Leelawadee UI", "Thonburi", "Noto Sans Thai", sans-serif; }
-#main { max-width: 860px; margin: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
-header { display: flex; justify-content: space-between; align-items: center; }
-h1 { font-size: 22px; margin: 0; } h2 { font-size: 16px; margin: 0; overflow-wrap: anywhere; } p { margin: 0; overflow-wrap: anywhere; }
+body { margin: 0; overflow: hidden; background: #14161c; color: #e8eaf0; font: 15px/1.5 system-ui, "Leelawadee UI", "Thonburi", "Noto Sans Thai", sans-serif; }
+#main { height: 100vh; display: flex; flex-direction: column; border: 1px solid #323746; }
+main { flex: 1; min-height: 0; overflow-y: auto; padding: 16px max(24px, calc(50% - 430px)) 32px; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 14px; }
+header { display: flex; align-items: center; gap: 12px; height: 44px; flex: none; padding-left: 16px; background: #1a1d25; border-bottom: 1px solid #282c38; user-select: none; -webkit-user-select: none; cursor: default; }
+header.mac { padding: 0 12px 0 84px; } header .ghost { font-size: 13px; padding: 2px 9px; }
+.window-buttons { display: flex; align-self: stretch; } .window-buttons button { width: 46px; padding: 0; border: 0; border-radius: 0; background: none; cursor: default; }
+.window-buttons button:hover { background: #323746; } .window-buttons .close:hover { background: #c42b1c; color: #fff; } .window-buttons :focus-visible { outline-offset: -3px; }
+.window-buttons svg { width: 10px; height: 10px; fill: none; stroke: currentColor; }
+.edge { position: fixed; z-index: 9; } .n, .s { left: 0; right: 0; height: 5px; cursor: ns-resize; } .e, .w { top: 0; bottom: 0; width: 5px; cursor: ew-resize; }
+.n, .ne, .nw { top: 0; } .s, .se, .sw { bottom: 0; } .e, .ne, .se { right: 0; } .w, .nw, .sw { left: 0; }
+.ne, .nw, .se, .sw { width: 10px; height: 10px; z-index: 10; } .ne, .sw { cursor: nesw-resize; } .nw, .se { cursor: nwse-resize; }
+h1 { font-size: 16px; margin: 0; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } h2 { font-size: 16px; margin: 0; overflow-wrap: anywhere; } p { margin: 0; overflow-wrap: anywhere; }
 section, .card { background: #1e212a; border-radius: 10px; padding: 16px; }
 section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .row { display: flex; gap: 10px; align-items: center; } .grow { flex: 1; min-width: 0; } .full, .wide { width: 100%; }
