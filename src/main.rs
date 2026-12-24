@@ -243,17 +243,27 @@ impl<R: io::Read> io::Read for Progress<R> {
     }
 }
 
-/// Download one tool, unpack it if needed, and only then put it in place.
-fn fetch_tool(name: &str, url: &str, tx: mpsc::UnboundedSender<u64>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+type AnyError = Box<dyn std::error::Error + Send + Sync>;
+
+fn http_agent(redirects: u32) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig};
-    let agent = ureq::Agent::config_builder()
+    ureq::Agent::config_builder()
+        .max_redirects(redirects)
         .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_body(Some(Duration::from_secs(30 * 60)))
         .build()
-        .new_agent();
-    let body = agent.get(url).call()?.into_body().into_reader();
-    let mut body = Progress { inner: body, bytes: 0, tx };
+        .new_agent()
+}
+
+fn download(url: &str, tx: mpsc::UnboundedSender<u64>) -> Result<impl io::Read, AnyError> {
+    let inner = http_agent(10).get(url).call()?.into_body().into_reader();
+    Ok(Progress { inner, bytes: 0, tx })
+}
+
+/// Download one tool, unpack it if needed, and only then put it in place.
+fn fetch_tool(name: &str, url: &str, tx: mpsc::UnboundedSender<u64>) -> Result<(), AnyError> {
+    let mut body = download(url, tx)?;
 
     let part = data_dir().join(format!("{name}.part"));
     let mut out = fs::File::create(&part)?;
@@ -304,6 +314,137 @@ async fn install_tools(update: bool, mut on_progress: impl FnMut(String)) -> Res
         }
     }
     if errors.is_empty() { Ok(()) } else { Err(errors.join(" · ")) }
+}
+
+// ---------------------------------------------------------------- updating this app
+
+/// Set at build time only, so that nothing on the user's computer can redirect updates.
+const RELEASES: &str = match option_env!("EZ_YTDLP_RELEASES") {
+    Some(url) => url,
+    None => "https://github.com/un4ckn0wl3z/ez-ytdlp/releases",
+};
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The release file for this computer, as named in .github/workflows/ci.yml.
+fn update_asset() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("ez-ytdlp-windows-x86_64.exe"),
+        ("linux", "x86_64") => Some("ez-ytdlp-linux-x86_64.tar.gz"),
+        ("macos", _) => Some("ez-ytdlp-macos-universal.zip"),
+        _ => None,
+    }
+}
+
+fn parse_version(text: &str) -> Option<[u64; 3]> {
+    let parts: Option<Vec<u64>> = text.split('.').map(|n| n.parse().ok()).collect();
+    parts?.try_into().ok()
+}
+
+/// What an update replaces: the program itself, or the whole bundle on macOS.
+fn installed_program() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if cfg!(target_os = "macos") {
+        exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
+    } else {
+        Some(exe)
+    }
+}
+
+/// The newest released version, if it is newer than this one. GitHub answers `/releases/latest`
+/// with a redirect to its tag, which needs no API call.
+fn newer_version() -> Result<Option<String>, AnyError> {
+    let response = http_agent(0).get(format!("{RELEASES}/latest")).call()?;
+    let location = response.headers().get("location").and_then(|l| l.to_str().ok()).unwrap_or_default();
+    let version = location.rsplit_once("/tag/v").map(|(_, v)| v.to_string());
+    Ok(version.filter(|v| parse_version(v) > parse_version(VERSION)))
+}
+
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn remove_any(path: &Path) {
+    let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+}
+
+/// Swap `program` for the one inside the downloaded release file. The old one is moved aside
+/// rather than overwritten, since Windows locks a running program but does let it be renamed.
+fn apply_update(data: &[u8], program: &Path) -> Result<(), AnyError> {
+    let (new, old) = (beside(program, ".new"), beside(program, ".old"));
+    remove_any(&new);
+    remove_any(&old);
+    unpack_update(data, &new)?;
+    fs::rename(program, &old)?;
+    if let Err(e) = fs::rename(&new, program) {
+        fs::rename(&old, program)?;
+        return Err(e.into());
+    }
+    // Still locked on Windows; the next start removes it.
+    remove_any(&old);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn unpack_update(data: &[u8], new: &Path) -> Result<(), AnyError> {
+    if !data.starts_with(b"MZ") {
+        return Err("not a Windows program".into());
+    }
+    Ok(fs::write(new, data)?)
+}
+
+#[cfg(target_os = "macos")]
+fn unpack_update(data: &[u8], new: &Path) -> Result<(), AnyError> {
+    // ditto keeps the bundle's permissions and signature intact.
+    let (zip, dir) = (beside(new, ".zip"), beside(new, ".dir"));
+    remove_any(&dir);
+    let result = (|| {
+        fs::write(&zip, data)?;
+        let status = std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&dir).status()?;
+        if !status.success() {
+            return Err("could not unpack the update".into());
+        }
+        Ok(fs::rename(dir.join("ez-ytdlp.app"), new)?)
+    })();
+    remove_any(&zip);
+    remove_any(&dir);
+    result
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn unpack_update(data: &[u8], new: &Path) -> Result<(), AnyError> {
+    for entry in tar::Archive::new(flate2::read::GzDecoder::new(data)).entries()? {
+        let mut entry = entry?;
+        if entry.path()?.file_name().is_some_and(|n| n == "ez-ytdlp") {
+            io::copy(&mut entry, &mut fs::File::create(new)?)?;
+            return Ok(fs::set_permissions(new, std::os::unix::fs::PermissionsExt::from_mode(0o755))?);
+        }
+    }
+    Err("the program is not in the update".into())
+}
+
+/// Download and install `version`, then return the program to start again.
+fn update_app(version: &str, tx: mpsc::UnboundedSender<u64>) -> Result<PathBuf, AnyError> {
+    let asset = update_asset().ok_or("no build for this system")?;
+    let program = installed_program().ok_or("the app is not installed as a bundle")?;
+    let mut data = Vec::new();
+    io::Read::read_to_end(&mut download(&format!("{RELEASES}/download/v{version}/{asset}"), tx)?, &mut data)?;
+    apply_update(&data, &program)?;
+    Ok(program)
+}
+
+fn restart(program: &Path) -> io::Result<()> {
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("/usr/bin/open");
+        c.arg("-n");
+        c.arg(program);
+        c
+    } else {
+        std::process::Command::new(program)
+    };
+    cmd.spawn()?;
+    std::process::exit(0)
 }
 
 // ---------------------------------------------------------------- login window
@@ -711,6 +852,42 @@ fn App() -> Element {
             installing.set(None);
         });
     };
+    // Look for a newer release of this app on every start. Being offline is not worth a message.
+    let mut newer = use_signal(|| None::<String>);
+    use_hook(|| {
+        if let Some(program) = installed_program().filter(|_| update_asset().is_some()) {
+            spawn(async move {
+                let found = tokio::task::spawn_blocking(move || {
+                    remove_any(&beside(&program, ".old"));
+                    newer_version()
+                });
+                if let Ok(Ok(version)) = found.await {
+                    newer.set(version);
+                }
+            });
+        }
+    });
+    let mut update = move |version: String| {
+        installing.set(Some(format!("ez-ytdlp {version}")));
+        spawn(async move {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let wanted = version.clone();
+            let task = tokio::task::spawn_blocking(move || update_app(&wanted, tx));
+            while let Some(mb) = rx.recv().await {
+                installing.set(Some(format!("ez-ytdlp {version} · {mb} MB")));
+            }
+            let result = match task.await {
+                Ok(Ok(program)) => restart(&program).map_err(|e| e.to_string()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = result {
+                notice.set(tr!("อัปเดตไม่สำเร็จ: {e} ดาวน์โหลดเองได้ที่ {RELEASES}", "Update failed: {e}. You can download it from {RELEASES}"));
+            }
+            installing.set(None);
+        });
+    };
+
     // First start: bring in everything that is not there yet.
     use_hook(|| {
         if !missing.peek().is_empty() {
@@ -815,19 +992,22 @@ fn App() -> Element {
     let s = settings.read().clone();
     ENGLISH.store(s.english, Ordering::Relaxed);
     let tools = missing.read().join(", ");
+    let busy = installing.read().is_some()
+        || checking.read().is_some()
+        || jobs.read().iter().any(|j| matches!(j.status, Status::Queued | Status::Running));
     let not_ready = installing.read().is_some() || find_tool("yt-dlp").is_none();
 
     rsx! {
         style { {CSS} }
         header {
-            h1 { "ez-ytdlp" }
+            h1 { "ez-ytdlp " small { class: "muted", "v{VERSION}" } }
             div { class: "row",
                 button { class: "ghost", onclick: move |_| { let en = settings.peek().english; settings.write().english = !en; },
                     if s.english { "ไทย" } else { "English" }
                 }
                 button {
                     class: "ghost",
-                    disabled: installing.read().is_some() || checking.read().is_some() || jobs.read().iter().any(|j| j.status == Status::Running),
+                    disabled: busy,
                     onclick: move |_| install(true),
                     {tr!("อัปเดต yt-dlp", "Update yt-dlp")}
                 }
@@ -835,11 +1015,20 @@ fn App() -> Element {
         }
 
         if let Some(progress) = installing.read().as_ref() {
-            p { class: "warn", {tr!("กำลังดาวน์โหลดเครื่องมือ: {progress}", "Downloading tools: {progress}")} }
+            p { class: "warn", {tr!("กำลังดาวน์โหลด: {progress}", "Downloading: {progress}")} }
         } else if !tools.is_empty() {
             div { class: "warn row",
                 span { class: "grow", {tr!("ยังไม่มีเครื่องมือ: {tools}", "Missing tools: {tools}")} }
                 button { onclick: move |_| install(false), {tr!("ลองดาวน์โหลดอีกครั้ง", "Try downloading again")} }
+            }
+        }
+
+        if let Some(version) = newer.read().clone().filter(|_| installing.read().is_none()) {
+            div { class: "update row",
+                span { class: "grow", {tr!("มี ez-ytdlp {version} ให้อัปเดตแล้ว", "ez-ytdlp {version} is available")} }
+                button { class: "primary", disabled: busy, onclick: move |_| update(version.clone()),
+                    {tr!("อัปเดตและเปิดใหม่", "Update and restart")}
+                }
             }
         }
 
@@ -1057,7 +1246,7 @@ button { cursor: pointer; white-space: nowrap; } button:hover:not(:disabled) { b
 .clip, .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .path, .muted { color: #a2a9ba; } .muted { font-size: 13px; } .num { min-width: 28px; text-align: right; }
 .entries { max-height: 300px; overflow-y: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
-.warn { background: #3d3115; color: #ffdf94; padding: 10px 14px; border-radius: 8px; } .notice { color: #ffdf94; }
+.warn { background: #3d3115; color: #ffdf94; padding: 10px 14px; border-radius: 8px; } .update { background: #1c2c55; padding: 10px 14px; border-radius: 8px; } .notice { color: #ffdf94; }
 .ok { color: #7bdc9a; } .bad { color: #ff9a9a; } .ok, .bad { font-size: 13px; }
 .job { border-top: 1px solid #323746; padding-top: 12px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 progress { width: 100%; height: 7px; accent-color: #3563e9; }
@@ -1067,6 +1256,76 @@ pre { max-height: 220px; overflow: auto; font-size: 12px; white-space: pre-wrap;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_versions() {
+        assert!(parse_version("0.10.0") > parse_version("0.9.9"));
+        assert!(parse_version("1.0") < parse_version("0.0.1"), "malformed versions never win");
+        assert!(parse_version(VERSION).is_some());
+    }
+
+    /// Not a real test: the update test runs it as a program that is in use.
+    #[test]
+    #[ignore]
+    fn stay_alive() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn replaces_a_running_program() {
+        let dir = std::env::temp_dir().join(format!("ez-ytdlp-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let program = dir.join(exe_name("app"));
+        fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let mut running = std::process::Command::new(&program)
+            .args(["--ignored", "--exact", "tests::stay_alive"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let content = b"MZ new version";
+        #[cfg(windows)]
+        let archive = content.to_vec();
+        #[cfg(not(windows))]
+        let archive = {
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), Default::default()));
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            tar.append_data(&mut header, "ez-ytdlp", &content[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap()
+        };
+        let result = apply_update(&archive, &program);
+        let bad = apply_update(b"<html>not a release</html>", &program);
+        let after = fs::read(&program);
+        running.kill().unwrap();
+        running.wait().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
+        assert!(bad.is_err());
+        assert_eq!(after.unwrap(), content);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replaces_a_bundle() {
+        let dir = std::env::temp_dir().join(format!("ez-ytdlp-test-{}", std::process::id()));
+        let (source, program) = (dir.join("new/ez-ytdlp.app"), dir.join("My App.app"));
+        for (app, content) in [(&source, "new"), (&program, "old")] {
+            fs::create_dir_all(app.join("Contents")).unwrap();
+            fs::write(app.join("Contents/file"), content).unwrap();
+        }
+        let zip = dir.join("update.zip");
+        let mut ditto = std::process::Command::new("/usr/bin/ditto");
+        assert!(ditto.args(["-c", "-k", "--keepParent"]).arg(&source).arg(&zip).status().unwrap().success());
+        let result = apply_update(&fs::read(&zip).unwrap(), &program);
+        let bad = apply_update(b"<html>not a release</html>", &program);
+        let after = fs::read_to_string(program.join("Contents/file"));
+        fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
+        assert!(bad.is_err());
+        assert_eq!(after.unwrap(), "new");
+    }
 
     #[test]
     fn compresses_selection() {
