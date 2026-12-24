@@ -1,6 +1,6 @@
 [package]
 name = "ez-ytdlp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -12,6 +12,9 @@ futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["process", "io-util", "macros", "sync"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+tar = { version = "0.4", default-features = false }
 
 [profile.release]
 strip = true

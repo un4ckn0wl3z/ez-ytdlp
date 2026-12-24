@@ -22,6 +22,12 @@ The builds are not signed by a paid developer certificate, so Windows SmartScree
 
 The first start downloads about 150 MB of tools. The app opens in Thai; the **English** button at the top switches it.
 
+## Updates
+
+On every start the app asks GitHub whether there is a newer release. If there is, **Update and restart** downloads it, replaces the program and opens it again; your settings and login stay. Nothing is installed until you press the button. Version 0.1.0 has no updater, so move on from it by downloading the new version by hand.
+
+If the app cannot replace itself, for example in a folder you may not write to, it says so and gives the download link. On macOS, move the app to **Applications** first.
+
 ## Where things are kept
 
 On Windows and Linux everything goes in an `ez-ytdlp-data` folder next to the program, so you can move the two together. If that place is read-only, and always on macOS, the app uses your user data folder instead:
@@ -52,7 +58,7 @@ Needs a recent stable Rust. On Debian or Ubuntu first run `sudo apt install libw
 cargo run --release
 ```
 
-All the code is in `src/main.rs`. To publish a release, set `version` in `Cargo.toml`, then push a matching tag such as `v0.1.0`; GitHub Actions builds and uploads the files.
+All the code is in `src/main.rs`; `build.rs` only sets the version shown next to the name. A release shows `v0.2.0`, while any other build shows something like `v0.2.0-dev (abc1234)`, where the last part is the commit. To publish a release, set `version` in `Cargo.toml`, then push a matching tag such as `v0.2.0`; GitHub Actions builds and uploads the files.
 
 Download only what you have the right to download.
 
@@ -76,6 +82,12 @@ Download only what you have the right to download.
 2. ถ้าเป็น playlist และอยากเลือกบางเพลง ให้กด **ตรวจสอบลิงก์** ก่อน แล้วติ๊กเลือก
 3. ถ้าต้องล็อกอิน เปิดหัวข้อ **ล็อกอิน / คุกกี้** เลือก **ล็อกอินในโปรแกรม** ล็อกอินให้เสร็จแล้วปิดหน้าต่าง ถ้า Google ไม่ยอมให้ล็อกอิน ให้ดึงคุกกี้จาก Firefox หรือใช้ไฟล์ `cookies.txt`
 4. ถ้าเว็บไหนเริ่มโหลดไม่ได้ ให้กด **อัปเดต yt-dlp** ก่อน
+
+### อัปเดตโปรแกรม
+
+ทุกครั้งที่เปิด โปรแกรมจะเช็กเวอร์ชันใหม่จาก GitHub ถ้ามี ให้กด **อัปเดตและเปิดใหม่** การตั้งค่าและคุกกี้ยังอยู่เหมือนเดิม และจะไม่ติดตั้งอะไรจนกว่าคุณจะกด ส่วนเวอร์ชัน 0.1.0 ยังไม่มีระบบนี้ ต้องโหลดเวอร์ชันใหม่เองหนึ่งครั้ง
+
+บน macOS ให้ย้ายโปรแกรมไปไว้ใน **Applications** ก่อน
 
 ### ข้อมูลเก็บไว้ที่ไหน
 
